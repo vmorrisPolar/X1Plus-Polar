@@ -3,6 +3,7 @@ from functools import lru_cache
 import os
 import glob
 import re
+import socket
 import sys
 import importlib
 import logging, logging.handlers
@@ -46,6 +47,25 @@ def get_MAC() -> str:
     with open(f"/sys/class/net/wlan0/address", "r") as file:
         mac_address = file.read().strip()
     return mac_address
+
+
+def get_local_ip() -> str | None:
+    """Return the printer's LAN IPv4 address used for outbound traffic."""
+    if is_emulating():
+        return "127.0.0.1"
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        # Does not transmit packets; asks the kernel routing table which local
+        # interface IP reaches the network (prefers wlan0/eth0 over usb0/lo).
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    finally:
+        s.close()
+    return None
 
 
 class Module:

@@ -10,6 +10,7 @@ module:
 
 import asyncio
 import aiohttp
+from aiohttp import web
 import datetime
 import logging
 import os
@@ -25,7 +26,7 @@ from Crypto.Hash import SHA256
 from base64 import b64encode
 
 from x1plus.aiocamera import AioRtspReceiver
-from x1plus.utils import get_MAC, is_emulating, serial_number
+from x1plus.utils import get_MAC, get_local_ip, is_emulating, serial_number
 
 from x1plus.services.x1plusd.dbus import X1PlusDBusService
 
@@ -119,6 +120,218 @@ class PolarCredentials:
     
     def ready(self):
         return (self.username and self.polar_sn and self.private_key and self.public_key) or (self.username and self.pin)
+
+class _LanMjpegServer:
+    """
+    Lightweight on-demand HTTP MJPEG server for local LAN live viewing
+    (consumed by polar-mobile-app's MjpegStreamClient via `camUrl`).
+
+    Opens a single persistent RTSP connection to Bambu's `ipcam` only while
+    at least one viewer is connected, fanning out decoded JPEG keyframes to
+    all viewers and closing the RTSP session after a short idle grace period.
+    """
+
+    BOUNDARY = b"frame"
+    IDLE_SHUTDOWN_SECONDS = 5.0
+    RETRY_DELAY_SECONDS = 2.0
+
+    def __init__(self, port: int = 8080):
+        self.port = port
+        self._runner = None
+        self._site = None
+        self._subscribers: set[asyncio.Queue] = set()
+        self._producer_task: asyncio.Task | None = None
+        self._idle_stop_task: asyncio.Task | None = None
+        self.latest_frame: bytes | None = None
+        self.latest_frame_ts: float = 0.0
+
+    @property
+    def running(self) -> bool:
+        return self._site is not None
+
+    def get_recent_frame(self, max_age: float = 10.0) -> bytes | None:
+        if self.latest_frame and (time.time() - self.latest_frame_ts) <= max_age:
+            return self.latest_frame
+        return None
+
+    async def start(self) -> None:
+        if self._site is not None:
+            return
+        app = web.Application()
+        app.router.add_get("/", self._handle_root)
+        app.router.add_get("/stream", self._handle_stream)
+        app.router.add_get("/snapshot", self._handle_snapshot)
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        try:
+            site = web.TCPSite(runner, "0.0.0.0", self.port, reuse_address=True)
+            await site.start()
+        except Exception:
+            await runner.cleanup()
+            raise
+        self._runner = runner
+        self._site = site
+        logger.info(f"Polar LAN MJPEG server listening on 0.0.0.0:{self.port}")
+
+    async def stop(self) -> None:
+        if self._idle_stop_task:
+            self._idle_stop_task.cancel()
+            self._idle_stop_task = None
+        if self._producer_task:
+            self._producer_task.cancel()
+            try:
+                await self._producer_task
+            except asyncio.CancelledError:
+                pass
+            self._producer_task = None
+        self._subscribers.clear()
+        if self._runner is not None:
+            await self._runner.cleanup()
+            self._runner = None
+            self._site = None
+            logger.info("Polar LAN MJPEG server stopped")
+
+    def _ensure_producer(self) -> None:
+        if self._idle_stop_task:
+            self._idle_stop_task.cancel()
+            self._idle_stop_task = None
+        if self._producer_task is None or self._producer_task.done():
+            self._producer_task = asyncio.create_task(self._producer_loop())
+
+    def _schedule_idle_stop(self) -> None:
+        if self._subscribers:
+            return
+        if self._idle_stop_task and not self._idle_stop_task.done():
+            return
+        self._idle_stop_task = asyncio.create_task(self._idle_stop_after_grace())
+
+    async def _idle_stop_after_grace(self) -> None:
+        try:
+            await asyncio.sleep(self.IDLE_SHUTDOWN_SECONDS)
+            if not self._subscribers and self._producer_task and not self._producer_task.done():
+                logger.info("Polar LAN MJPEG: no viewers, closing RTSP producer")
+                self._producer_task.cancel()
+                try:
+                    await self._producer_task
+                except asyncio.CancelledError:
+                    pass
+                self._producer_task = None
+        except asyncio.CancelledError:
+            pass
+
+    def _broadcast(self, jpeg: bytes) -> None:
+        self.latest_frame = jpeg
+        self.latest_frame_ts = time.time()
+        for q in list(self._subscribers):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(jpeg)
+            except asyncio.QueueFull:
+                pass
+
+    async def _producer_loop(self) -> None:
+        logger.info("Polar LAN MJPEG: starting RTSP producer")
+        try:
+            while self._subscribers:
+                try:
+                    cam = AioRtspReceiver()
+                    async for jpeg in cam.iter_jpegs():
+                        self._broadcast(jpeg)
+                        if not self._subscribers:
+                            break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"Polar LAN MJPEG RTSP error: {e}")
+                    if self._subscribers:
+                        await asyncio.sleep(self.RETRY_DELAY_SECONDS)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            logger.info("Polar LAN MJPEG: RTSP producer stopped")
+
+    async def _handle_root(self, request: web.Request) -> web.StreamResponse:
+        action = request.query.get("action", "stream").lower()
+        if action == "snapshot":
+            return await self._handle_snapshot(request)
+        return await self._handle_stream(request)
+
+    async def _handle_snapshot(self, request: web.Request) -> web.Response:
+        jpeg = self.get_recent_frame(max_age=5.0)
+        if jpeg is None:
+            try:
+                cam = AioRtspReceiver()
+                jpeg = await asyncio.wait_for(cam.receive_jpeg(), timeout=15)
+                self.latest_frame = jpeg
+                self.latest_frame_ts = time.time()
+            except Exception as e:
+                logger.error(f"Polar LAN snapshot failed: {e}")
+                return web.Response(status=503, text=f"Camera unavailable: {e}")
+        return web.Response(
+            body=jpeg,
+            content_type="image/jpeg",
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
+
+    async def _handle_stream(self, request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": f"multipart/x-mixed-replace; boundary={self.BOUNDARY.decode('ascii')}",
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+            },
+        )
+        # Send HTTP 200 headers immediately so clients with short connect
+        # timeouts (e.g. polar-mobile-app's 3s connectTimeout) don't abort
+        # while waiting for the first IDR keyframe.
+        await response.prepare(request)
+
+        queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=2)
+        self._subscribers.add(queue)
+        self._ensure_producer()
+        logger.info(f"Polar LAN MJPEG client connected ({len(self._subscribers)} active)")
+
+        try:
+            cached = self.get_recent_frame(max_age=5.0)
+            if cached is not None:
+                await self._write_mjpeg_frame(response, cached)
+
+            while True:
+                jpeg = await queue.get()
+                await self._write_mjpeg_frame(response, jpeg)
+        except (
+            asyncio.CancelledError,
+            ConnectionResetError,
+            BrokenPipeError,
+            aiohttp.ClientConnectionResetError,
+        ):
+            pass
+        except Exception as e:
+            logger.debug(f"Polar LAN MJPEG client ended: {e}")
+        finally:
+            self._subscribers.discard(queue)
+            logger.info(f"Polar LAN MJPEG client disconnected ({len(self._subscribers)} active)")
+            if not self._subscribers:
+                self._schedule_idle_stop()
+
+        return response
+
+    @classmethod
+    async def _write_mjpeg_frame(cls, response: web.StreamResponse, jpeg: bytes) -> None:
+        header = (
+            b"--" + cls.BOUNDARY + b"\r\n"
+            b"Content-Type: image/jpeg\r\n"
+            b"Content-Length: " + str(len(jpeg)).encode("ascii") + b"\r\n"
+            b"\r\n"
+        )
+        await response.write(header + jpeg + b"\r\n")
+
 
 class PolarPrintService(X1PlusDBusService):
     STATE_TIMEOUTS = {
@@ -223,6 +436,10 @@ class PolarPrintService(X1PlusDBusService):
         # Watch for settings changes
         self.daemon.settings.on("polar.enabled", self._on_enabled_changed)
 
+        self.lan_stream_enabled = self.daemon.settings.get("polar.lan_stream_enabled", True)
+        cam_port = int(self.daemon.settings.get("polar.cam_port", 8080))
+        self.mjpeg_server = _LanMjpegServer(port=cam_port)
+
         self.status_task = None
         
         self.watchdog_task = None
@@ -242,7 +459,18 @@ class PolarPrintService(X1PlusDBusService):
             **kwargs,
         )
 
+    async def _sync_mjpeg_server(self) -> None:
+        if self.enabled and self.lan_stream_enabled:
+            if not self.mjpeg_server.running:
+                try:
+                    await self.mjpeg_server.start()
+                except Exception as e:
+                    logger.error(f"failed to start Polar LAN MJPEG server: {e}")
+        elif self.mjpeg_server.running:
+            await self.mjpeg_server.stop()
+
     async def task(self) -> None:
+        await self._sync_mjpeg_server()
         # It will shut itself down if we are not enabled.
         self.watchdog_task = asyncio.create_task(self._watchdog_task())
         await super().task()
@@ -250,6 +478,7 @@ class PolarPrintService(X1PlusDBusService):
     def _on_enabled_changed(self):
         """Handle when polar.enabled setting changes."""
         self.enabled = self.daemon.settings.get("polar.enabled", False)
+        asyncio.create_task(self._sync_mjpeg_server())
         if self.enabled and not self.watchdog_task:
             self.watchdog_task = asyncio.create_task(self._watchdog_task())
         else:
@@ -421,16 +650,19 @@ class PolarPrintService(X1PlusDBusService):
             "mfgSn": serial_number(),
             "printerMake": "Bambu Lab X1 Carbon",
         }
+        local_ip = get_local_ip()
+        if local_ip:
+            data["localIP"] = local_ip
+            if self.mjpeg_server and self.mjpeg_server.running:
+                data["camUrl"] = f"http://{local_ip}:{self.mjpeg_server.port}/?action=stream"
         """
         Note that the following optional fields might be used in future.
         "version": "currently installed software version", // string, optional
-        "localIP": "printer's local IP address",           // string, optional
         "rotateImg": 0 | 1,                                // integer, optional
         "transformImg": 0 - 7,                             // integer, optional
         "camOff": 0 | 1,                                   // integer, optional
-        "camUrl": "URL for printer's live camera feed"     // string, optional
         """
-        logger.info("Polar emitting hello")
+        logger.info(f"Polar emitting hello (localIP={data.get('localIP')}, camUrl={data.get('camUrl')})")
         await self.socket.emit("hello", data)
 
     async def _on_hello_response(self, response, *args, **kwargs) -> None:
@@ -807,8 +1039,10 @@ class PolarPrintService(X1PlusDBusService):
                     # Capture and upload a new image every other status
                     # update -- but swallow this exception if it goes wrong.
                     try:
-                        cam = AioRtspReceiver()
-                        jpeg = await asyncio.wait_for(cam.receive_jpeg(), timeout=15)
+                        jpeg = self.mjpeg_server.get_recent_frame(max_age=10.0) if self.mjpeg_server else None
+                        if jpeg is None:
+                            cam = AioRtspReceiver()
+                            jpeg = await asyncio.wait_for(cam.receive_jpeg(), timeout=15)
 
                         if self.status in [0, 1, 8, 9, 10, 15]:
                             # In these cases send idle image.

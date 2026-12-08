@@ -23,6 +23,30 @@ NALU_TYPE_SEQUENCE_PARAMETER_SET = 7
 NALU_TYPE_PICTURE_PARAMETER_SET = 8
 NALU_TYPE_FU_A = 28 # that's "Fragmentation Unit A" to you!
 
+async def h264_to_jpeg(h264: bytes) -> bytes:
+    """Decode a single self-contained H.264 access unit (SPS+PPS+IDR) to JPEG."""
+    with tempfile.NamedTemporaryFile(dir="/tmp", suffix=".h264") as h264file, \
+         tempfile.NamedTemporaryFile(dir="/tmp", suffix=".jpg") as jpegfile:
+        h264file.write(h264)
+        h264file.flush()
+        proc = await asyncio.create_subprocess_exec(
+            "/opt/x1plus/bin/h264tojpeg",
+            h264file.name,
+            jpegfile.name,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            err = stderr.decode("utf-8", errors="replace").strip() if stderr else ""
+            raise RuntimeError(f"h264tojpeg failed (rc={proc.returncode}): {err}")
+        jpegfile.seek(0)
+        jpeg = jpegfile.read()
+        if not jpeg:
+            raise RuntimeError("h264tojpeg produced empty output")
+        return jpeg
+
+
 class AioRtspReceiver:
     def __init__(self):
         self.url = f'rtsps://bblp:{open("/config/device/access_token", "r").read().strip()}@127.0.0.1/streaming/live/1'
@@ -34,6 +58,8 @@ class AioRtspReceiver:
         return RTSPReader(self.url, log_level=10, ssl=ssl_ctx)
 
     def handle_nalu(self, pkt):
+        if not pkt:
+            return
         nalu_header = pkt[0]
         if nalu_header >> 7: # "forbidden_zero_bit"
             logger.error(f"NALU with header {nalu_header:2x} is broken")
@@ -42,24 +68,34 @@ class AioRtspReceiver:
         nalu_type = nalu_header & 0x1F
     
         if nalu_type == NALU_TYPE_FU_A:
+            if len(pkt) < 2:
+                return
             fu_header = pkt[1]
             if fu_header >> 7: # start bit for FU
                 # forge a header
                 self.fu_buf = bytes([(nalu_nri << 5) | (fu_header & 0x1F)])
+            elif not self.fu_buf:
+                # continuation packet without a start packet; drop
+                return
             self.fu_buf += pkt[2:]
             if (fu_header >> 6) & 1: # end bit for FU
-                self.handle_nalu(self.fu_buf)
+                nalu = self.fu_buf
+                self.fu_buf = b""
+                self.handle_nalu(nalu)
         elif nalu_type == NALU_TYPE_SEQUENCE_PARAMETER_SET:
             self.got_seqparam = True
-            self.received_nals += b"\x00\x00\x01" + pkt
+            self.sps = b"\x00\x00\x01" + pkt
+            self.received_nals += self.sps
             logger.debug("sequence parameter set")
         elif nalu_type == NALU_TYPE_PICTURE_PARAMETER_SET:
             self.got_picparam = True
-            self.received_nals += b"\x00\x00\x01" + pkt
+            self.pps = b"\x00\x00\x01" + pkt
+            self.received_nals += self.pps
             logger.debug("picture parameter set")
         elif nalu_type == NALU_TYPE_CODED_IDR_SLICE:
             self.got_idr = True
-            self.received_nals += b"\x00\x00\x01" + pkt
+            self.idr = b"\x00\x00\x01" + pkt
+            self.received_nals += self.idr
             logger.debug(f"coded IDR slice, {len(pkt)} bytes")
         elif nalu_type == NALU_TYPE_CODED_NONIDR_SLICE:
             logger.debug(f"coded non-IDR slice, {len(pkt)} bytes")
@@ -69,6 +105,9 @@ class AioRtspReceiver:
     async def receive_h264(self):
         self.received_nals = b""
         self.fu_buf = b""
+        self.sps = b""
+        self.pps = b""
+        self.idr = b""
         self.got_seqparam = False
         self.got_picparam = False
         self.got_idr = False
@@ -89,11 +128,33 @@ class AioRtspReceiver:
         h264 = await self.receive_h264()
         if h264 is None:
             raise RuntimeError("receive_h264 returned no data (stream closed before a full frame was received)")
-        with tempfile.NamedTemporaryFile() as h264file, tempfile.NamedTemporaryFile() as jpegfile:
-            h264file.write(h264)
-            os.system(f"/opt/x1plus/bin/h264tojpeg {h264file.name} {jpegfile.name}")
-            jpeg = jpegfile.read()
-        return jpeg
+        return await h264_to_jpeg(h264)
+
+    async def iter_jpegs(self):
+        """
+        Keep a single RTSP connection open and yield decoded JPEG bytes for
+        each IDR keyframe received. Avoids repeated RTSP connect/disconnect
+        cycles that trigger Bambu ipcam's resource leak.
+        """
+        self.received_nals = b""
+        self.fu_buf = b""
+        self.sps = b""
+        self.pps = b""
+        self.idr = b""
+        self.got_seqparam = False
+        self.got_picparam = False
+        self.got_idr = False
+
+        async with self.local_rtspreader() as reader:
+            async for pkt in reader.iter_packets():
+                self.handle_nalu(pkt.data)
+
+                if self.got_idr and self.sps and self.pps:
+                    h264 = self.sps + self.pps + self.idr
+                    self.got_idr = False
+                    self.idr = b""
+                    self.received_nals = b""
+                    yield await h264_to_jpeg(h264)
 
 async def _main():
     logger.setLevel(logging.DEBUG)
